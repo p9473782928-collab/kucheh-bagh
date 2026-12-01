@@ -1,0 +1,9 @@
+{
+  "name": "kucheh-bagh",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Online 3D city game",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
