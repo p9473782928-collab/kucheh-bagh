@@ -1,0 +1,177 @@
+// Kucheh-Bagh online server. No packages needed: only Node.js (version 18 or newer).
+// It serves the game page and relays player positions and chat over WebSocket.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+// Serves the highest-numbered game page (game3.html, game4.html ...), or game.html if there is none.
+function pickIndex() {
+  let best = path.join(__dirname, 'game.html'), bestN = 0;
+  try {
+    for (const f of fs.readdirSync(__dirname)) {
+      const m = /^game(\d+)\.html$/.exec(f);
+      if (m && Number(m[1]) > bestN) { bestN = Number(m[1]); best = path.join(__dirname, f); }
+    }
+  } catch (_) {}
+  return best;
+}
+const MAX_PLAYERS = 60;
+const reports = [];   // last reports from the city hall, also printed in the logs and saved in reports.jsonl
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+// Admin code comes from the ADMIN_CODE setting on the hosting site (never written in this file).
+const ADMIN_HASH = process.env.ADMIN_CODE ? crypto.createHash('sha256').update(String(process.env.ADMIN_CODE)).digest() : null;
+function isAdminCode(code) {
+  if (!ADMIN_HASH || typeof code !== 'string') return false;
+  return crypto.timingSafeEqual(ADMIN_HASH, crypto.createHash('sha256').update(code).digest());
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/health') { res.writeHead(200); res.end('ok'); return; }
+  if (req.url === '/' || req.url.startsWith('/?') || req.url === '/index.html') {
+    fs.readFile(pickIndex(), (err, data) => {
+      if (err) { res.writeHead(500); res.end('game page not found'); return; }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(data);
+    });
+    return;
+  }
+  res.writeHead(404); res.end('not found');
+});
+
+/* ---------- minimal WebSocket (text frames only) ---------- */
+const players = new Map(); // id -> { socket, state, lastMsg }
+let nextId = 1;
+
+function frame(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const n = payload.length;
+  let head;
+  if (n < 126) head = Buffer.from([0x81, n]);
+  else if (n < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(n, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2); }
+  return Buffer.concat([head, payload]);
+}
+function send(sock, obj) {
+  if (sock.destroyed || !sock.writable) return;
+  try { sock.write(frame(JSON.stringify(obj))); } catch (_) {}
+}
+function broadcast(obj, exceptId) {
+  const f = frame(JSON.stringify(obj));
+  for (const [id, p] of players) {
+    if (id === exceptId || p.socket.destroyed || !p.socket.writable) continue;
+    try { p.socket.write(f); } catch (_) {}
+  }
+}
+
+// Reads frames from a buffer. Returns { messages: [string], rest: Buffer, close: bool, pong: [Buffer] }
+function parseFrames(buf) {
+  const out = { messages: [], rest: buf, close: false, pings: [] };
+  let off = 0;
+  while (buf.length - off >= 2) {
+    const b0 = buf[off], b1 = buf[off + 1];
+    const fin = (b0 & 0x80) !== 0, op = b0 & 0x0f, masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f, pos = off + 2;
+    if (len === 126) { if (buf.length - pos < 2) break; len = buf.readUInt16BE(pos); pos += 2; }
+    else if (len === 127) { if (buf.length - pos < 8) break; len = Number(buf.readBigUInt64BE(pos)); pos += 8; }
+    if (len > 16384) { out.close = true; break; }
+    let mask = null;
+    if (masked) { if (buf.length - pos < 4) break; mask = buf.slice(pos, pos + 4); pos += 4; }
+    if (buf.length - pos < len) break;
+    const data = Buffer.from(buf.slice(pos, pos + len));
+    if (mask) for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+    off = pos + len;
+    if (op === 0x8) { out.close = true; break; }
+    if (op === 0x9) out.pings.push(data);
+    else if ((op === 0x1 || op === 0x0) && fin) out.messages.push(data.toString('utf8'));
+  }
+  out.rest = buf.slice(off);
+  return out;
+}
+
+const num = (v, lim) => (typeof v === 'number' && isFinite(v)) ? Math.max(-lim, Math.min(lim, v)) : 0;
+function cleanState(m) {
+  const car = (typeof m.cx === 'number' && isFinite(m.cx) && typeof m.cz === 'number' && isFinite(m.cz)) ? { cx: num(m.cx, 120), cz: num(m.cz, 120), cr: num(m.cr, 10), cd: m.cd === 1 ? 1 : 0, cm: m.cm === 1 ? 1 : 0, cs: num(m.cs, 1) } : {};
+  return Object.assign(car, {
+    x: num(m.x, 120), z: num(m.z, 120), r: num(m.r, 10),
+    n: typeof m.n === 'string' ? m.n.replace(/[\u0000-\u001f]/g, ' ').slice(0, 14) : '',
+    t: (Number.isInteger(m.t) && m.t >= 0 && m.t <= 0xffffff) ? m.t : 0x1d2a47
+  });
+}
+
+server.on('upgrade', (req, socket) => {
+  const key = req.headers['sec-websocket-key'];
+  if (!key || (req.headers.upgrade || '').toLowerCase() !== 'websocket' || players.size >= MAX_PLAYERS) { socket.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+  socket.setNoDelay(true);
+
+  const id = String(nextId++);
+  const player = { socket, state: null, lastMsg: 0, lastChat: 0, admin: false, lastTry: 0, tries: 0, lastNote: 0, lastRep: 0 };
+  players.set(id, player);
+  const others = [];
+  for (const [pid, p] of players) if (pid !== id && p.state) others.push(Object.assign({ id: pid }, p.state, { a: p.admin ? 1 : 0 }));
+  send(socket, { y: 'hello', id, players: others });
+
+  let buf = Buffer.alloc(0);
+  socket.on('data', (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    if (buf.length > 65536) { socket.destroy(); return; }
+    const r = parseFrames(buf); buf = r.rest;
+    r.pings.forEach((d) => { try { socket.write(Buffer.concat([Buffer.from([0x8a, d.length]), d])); } catch (_) {} });
+    r.messages.forEach((txt) => {
+      let m; try { m = JSON.parse(txt); } catch (_) { return; }
+      if (!m || typeof m !== 'object') return;
+      const now = Date.now();
+      if (m.y === 'p') {
+        if (now - player.lastMsg < 30) return; // at most about 30 updates per second
+        player.lastMsg = now;
+        player.state = cleanState(m);
+        broadcast(Object.assign({ y: 'p', id }, player.state, { a: player.admin ? 1 : 0 }), id);
+      } else if (m.y === 'a') {
+        // admin login attempt: at most one try per second, ten tries per connection
+        if (now - player.lastTry < 1000 || player.tries >= 10) { send(socket, { y: 'admin', ok: false }); return; }
+        player.lastTry = now; player.tries++;
+        player.admin = isAdminCode(m.code);
+        send(socket, { y: 'admin', ok: player.admin });
+        if (player.admin && player.state) broadcast(Object.assign({ y: 'p', id }, player.state, { a: 1 }), id);
+      } else if (m.y === 'n') {
+        // announcement to everyone: admin only
+        if (!player.admin || typeof m.text !== 'string' || now - player.lastNote < 1500) return;
+        player.lastNote = now;
+        const text = m.text.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 120);
+        if (text) broadcast({ y: 'n', text });
+      } else if (m.y === 'r') {
+        // city hall: a report or a bug report from a player (one per 20 seconds)
+        if (now - player.lastRep < 20000) { send(socket, { y: 'r', ok: false, why: 'wait' }); return; }
+        const clean = (v, n) => String(v === undefined ? '' : v).replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, n);
+        const text = clean(m.t, 500);
+        if (text.length < 3) { send(socket, { y: 'r', ok: false, why: 'short' }); return; }
+        player.lastRep = now;
+        const rec = { at: new Date().toISOString(), k: m.k === 'bug' ? 'bug' : 'report', n: clean(m.n, 14), t: text, i: clean(m.i, 120) };
+        reports.push(rec); if (reports.length > 200) reports.shift();
+        console.log('REPORT ' + JSON.stringify(rec));
+        try { fs.appendFile(path.join(__dirname, 'reports.jsonl'), JSON.stringify(rec) + '\n', () => {}); } catch (_) {}
+        send(socket, { y: 'r', ok: true });
+      } else if (m.y === 'rl') {
+        if (player.admin) send(socket, { y: 'rl', items: reports.slice(-5) });
+      } else if (m.y === 'c' && typeof m.m === 'string') {
+        if (now - player.lastChat < 700) return;
+        player.lastChat = now;
+        const text = m.m.replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60);
+        if (text) broadcast({ y: 'c', id, m: text });
+      }
+    });
+    if (r.close) socket.end();
+  });
+  const bye = () => { if (players.delete(id)) broadcast({ y: 'l', id }); };
+  socket.on('close', bye); socket.on('end', bye); socket.on('error', () => { bye(); socket.destroy(); });
+});
+
+// keep connections alive behind hosting proxies
+setInterval(() => {
+  for (const p of players.values()) { try { p.socket.write(Buffer.from([0x89, 0x00])); } catch (_) {} }
+}, 25000);
+
+server.listen(PORT, () => console.log('Kucheh-Bagh is running on port ' + PORT));
